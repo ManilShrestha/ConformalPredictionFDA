@@ -1,0 +1,28 @@
+# LLM Extraction + Ontology Grounding Pipeline
+# Install with: pip install -r requirements.txt
+
+# LLM APIs
+openai>=1.0.0
+
+# Environment and config
+python-dotenv>=1.0.0
+pyyaml>=6.0.0
+
+# Data validation
+pydantic>=2.0.0
+
+# Fuzzy matching
+rapidfuzz>=3.0.0
+
+# HTTP client for ontology APIs
+httpx>=0.25.0
+
+# Database
+sqlalchemy>=2.0.0
+
+# Progress bar
+tqdm>=4.60.0
+
+# Vector semantic search
+qdrant-client>=1.7.0
+numpy>=1.24.0

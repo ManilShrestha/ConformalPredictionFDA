@@ -1,0 +1,163 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual Environment
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Jupyter Notebook
+.ipynb_checkpoints
+*.ipynb
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# API Keys and Secrets
+*_key.txt
+*_secret.txt
+credentials.json
+secrets.yaml
+
+# Data files (large datasets)
+*.csv
+*.jsonl
+*.parquet
+data/raw/
+data/processed/
+
+# Model outputs and checkpoints
+checkpoints/*.json
+checkpoints/*.jsonl
+checkpoints/raw_*.jsonl
+extraction_results_*.json
+!checkpoints/.gitkeep
+
+# Logs
+logs/
+*.log
+*.out
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.bak
+
+# Results and analysis outputs
+results/
+figures/
+plots/
+*.png
+*.jpg
+*.pdf
+!docs/*.png
+!docs/*.pdf
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Vector store / embeddings
+*.faiss
+*.npy
+*.npz
+qdrant_data/
+
+# UMLS data (proprietary)
+umls/
+MetamorphoSys/
+
+# OS specific
+Thumbs.db
+.Spotlight-V100
+.Trashes
+
+# pytest
+.pytest_cache/
+.coverage
+htmlcov/
+
+# mypy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Backup files
+*.backup
+*_backup.*
+*_old.*
+
+# Specific to this project
+asthma_indicated.json.bak
+factscore_batch_*.jsonl
+batch_*.jsonl
+together_raw_results_*.jsonl
+extraction_results_*_with_factscore.json
+
+# Large data files (>10MB) - keep out of repo
+asthma_all_mentions.json
+asthma_indicated.json
+data/asthma_all_mentions.json
+cache/qdrant_data/
+fda-labels/*.zip
+fda-labels/*.json
+checkpoints/raw_batch_results_*.jsonl
+checkpoints/extraction_results_*.json
+
+# But keep example/template files
+!example_*.json
+!template_*.json
+!.gitkeep
+claude.md
+*json
+data/*.json
+*.md
+cache/
+checkpoints/
+logs/
+results/
+extractions/
+knowledge_graph.json
+knowledge_graph.jsonl
+knowledge_graph.parquet
+knowledge_graph.csv
+knowledge_graph.txt
+knowledge_graph.html
+knowledge_graph.xml
+fda-labels/

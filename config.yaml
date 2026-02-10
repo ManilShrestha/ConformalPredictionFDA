@@ -1,0 +1,44 @@
+llm:
+  provider: "openai"  # "openai" or "azure"
+
+  openai:
+    model: "gpt-5.1"  # Supports logprobs (required for conformal calibration)
+    # Other logprobs-compatible models: gpt-4o, gpt-4o-mini, gpt-4.1
+    # API key loaded from .env: OPENAI_API_KEY
+
+  azure:
+    endpoint: "https://airandd-azure-ai-studio-2.cognitiveservices.azure.com/"
+    model_name: "gpt-5.1"
+    deployment: "gpt-5.1-provisioned"
+    api_version: "2024-12-01-preview"
+    # API key loaded from .env: AZURE_OPENAI_API_KEY
+
+grounding:
+  cache_path: "./cache/ontologies.db"
+  strategy: "cache_first"  # "cache_first", "api_first", "cache_only"
+
+  match_thresholds:
+    fuzzy: 0.85
+    semantic: 0.80
+
+  rate_limits:
+    rxnorm: 20  # requests/second (no key needed)
+    umls: 1     # requests/second (with API key)
+
+extraction:
+  sections:
+    - indications_and_usage
+    - adverse_reactions
+    - drug_interactions
+    - contraindications
+    - warnings
+    - pregnancy
+    - pediatric_use
+    - geriatric_use
+  batch_size: 10
+  save_intermediate: true
+  output_dir: "./extractions"
+
+data:
+  input_file: "./asthma_indicated.json"
+  output_file: "./knowledge_graph.json"

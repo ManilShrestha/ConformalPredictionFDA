@@ -1,0 +1,46 @@
+# Example configuration for FDA Drug Label KG Pipeline
+# Copy this to config.yaml and update values as needed
+
+llm:
+  provider: "openai"  # "openai" or "azure"
+
+  openai:
+    model: "gpt-5-mini-2025-08-07"
+    # API key loaded from .env: OPENAI_API_KEY
+
+  azure:
+    endpoint: "https://your-azure-endpoint.cognitiveservices.azure.com/"
+    model_name: "gpt-5.1"
+    deployment: "your-deployment-name"
+    api_version: "2024-12-01-preview"
+    # API key loaded from .env: AZURE_OPENAI_API_KEY
+
+grounding:
+  cache_path: "./cache/ontologies.db"
+  strategy: "cache_first"  # "cache_first", "api_first", "cache_only"
+
+  match_thresholds:
+    fuzzy: 0.85
+    semantic: 0.80
+
+  rate_limits:
+    rxnorm: 20  # requests/second (no key needed)
+    umls: 1     # requests/second (with API key)
+
+extraction:
+  sections:
+    - indications_and_usage
+    - adverse_reactions
+    - drug_interactions
+    - contraindications
+    - warnings
+    - pregnancy
+    - pediatric_use
+    - geriatric_use
+  batch_size: 10
+  save_intermediate: true
+  output_dir: "./extractions"
+
+data:
+  input_file: "./asthma_indicated.json"
+  output_file: "./knowledge_graph.json"
