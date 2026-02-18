@@ -146,8 +146,10 @@ checkpoints/extraction_results_*.json
 !.gitkeep
 claude.md
 *json
-data/*.json
+data/
 *.md
+!README.md
+*.tar.gz
 cache/
 checkpoints/
 logs/

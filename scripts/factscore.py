@@ -2,7 +2,11 @@
 """FactScore verification for FDA drug label extractions.
 
 Verifies each extracted entity against the original FDA label source text
-using DeepSeek (sync) to produce a factscore (0-3).
+using an LLM to produce a factscore (0-3).
+
+Supports two modes:
+- sync: Real-time API calls via ThreadPoolExecutor (DeepSeek or OpenAI)
+- batch: OpenAI Batch API for large-scale scoring (OpenAI only)
 
 Scoring:
 - 0: NOT VERIFIED — claim not found or contradicted
@@ -11,11 +15,17 @@ Scoring:
 - 3: FULLY VERIFIED — explicitly and completely stated
 
 Usage:
+    # Sync mode (original, works with DeepSeek or OpenAI)
     python scripts/factscore.py \
-        --extraction-dir checkpoints/ \
+        --extraction-file checkpoints/gpt-4.1/extraction_results_*.json \
         --source asthma_indicated.json \
-        --provider deepseek \
-        --num-workers 4
+        --provider deepseek --mode sync
+
+    # Batch mode (OpenAI Batch API, much faster for large runs)
+    python scripts/factscore.py \
+        --extraction-file checkpoints/gpt-4.1/extraction_results_*.json \
+        --source asthma_indicated.json \
+        --provider openai --model gpt-5-mini --mode batch
 """
 
 import argparse
@@ -152,7 +162,63 @@ def build_source_index(source_file: str) -> dict:
 
 
 def make_atomic_statement(entity: dict, drug_name: str, section: str) -> str:
-    """Build an atomic claim from an entity dict."""
+    """Build an atomic claim from an entity dict.
+
+    Uses section-specific templates to produce accurate claims,
+    especially for sections where entities have structured fields
+    (e.g., pediatric_use with recommendation=not_established).
+    """
+    # Section-specific claim builders
+    if section == "pediatric_use":
+        age = entity.get("age_group", "unknown age group")
+        rec = entity.get("recommendation", "")
+        indication = entity.get("indication")
+        dosing = entity.get("dosing_info")
+        # Build indication qualifier
+        ind_str = f" for {indication}" if indication and indication != "general" else ""
+        if rec == "not_established":
+            return (f"The safety and effectiveness of {drug_name}{ind_str} in pediatric patients "
+                    f"aged {age} have not been established.")
+        elif rec == "not_recommended":
+            return f"{drug_name} is not recommended{ind_str} for pediatric patients aged {age}."
+        elif rec == "contraindicated":
+            return f"{drug_name} is contraindicated{ind_str} in pediatric patients aged {age}."
+        elif rec == "approved":
+            claim = f"{drug_name} is approved for use{ind_str} in pediatric patients aged {age}."
+            if dosing:
+                claim += f" Dosing: {dosing}."
+            return claim
+        else:
+            return f"{drug_name} has pediatric use information{ind_str} for patients aged {age}: {rec}."
+
+    if section == "geriatric_use":
+        rec = entity.get("recommendation", "")
+        dosing_adj = entity.get("dosing_adjustment")
+        monitoring = entity.get("monitoring")
+        claim = f"{drug_name} has the following geriatric use recommendation: {rec}."
+        if dosing_adj:
+            claim += f" Dosing adjustment: {dosing_adj}."
+        if monitoring:
+            claim += f" Monitoring: {monitoring}."
+        return claim
+
+    if section == "pregnancy":
+        risk = entity.get("risk_summary", "")
+        cat = entity.get("pregnancy_category")
+        claim = f"{drug_name} has the following pregnancy risk information: {risk}."
+        if cat:
+            claim = f"{drug_name} is pregnancy category {cat}. {claim}"
+        return claim
+
+    if section == "contraindications":
+        condition = entity.get("condition", "")
+        reason = entity.get("reason")
+        claim = f"{drug_name} is contraindicated in patients with {condition}."
+        if reason:
+            claim += f" Reason: {reason}."
+        return claim
+
+    # Default: use the ENTITY_TYPE_MAP
     key, type_label = ENTITY_TYPE_MAP.get(section, (None, "entity"))
     if key and key in entity:
         name = entity[key]
@@ -188,7 +254,7 @@ def load_extraction_results(filepath: Path) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Verification
+# Verification — Sync Mode
 # ---------------------------------------------------------------------------
 
 class FactScorer:
@@ -351,6 +417,327 @@ def _save_checkpoint(entities: list[dict], filepath: str):
 
 
 # ---------------------------------------------------------------------------
+# Verification — Batch Mode (OpenAI Batch API)
+# ---------------------------------------------------------------------------
+
+MAX_BATCH_TASKS = 25_000  # OpenAI limit: 50K requests / 200MB per batch
+
+
+def _build_batch_tasks(
+    entities: list[dict],
+    source_index: dict,
+    model: str,
+    batch_file_prefix: str,
+) -> list[str]:
+    """Create JSONL batch file(s) with one task per sub-entity.
+
+    Splits into multiple files if tasks exceed MAX_BATCH_TASKS.
+    custom_id format: "{row_idx}_{sub_entity_idx}"
+
+    Returns list of batch file paths.
+    """
+    tasks = []
+    skipped = 0
+
+    for row_idx, entity in enumerate(entities):
+        drug_id = entity.get("drug_id", "")
+        section = entity.get("section", "")
+        drug_name = entity.get("drug_name", "Unknown")
+
+        source_text = source_index.get(drug_id, {}).get(section, "")
+        if not source_text:
+            skipped += 1
+            continue
+
+        sub_entities = entity.get("entities", [])
+        if not sub_entities:
+            skipped += 1
+            continue
+
+        for sub_idx, sub_entity in enumerate(sub_entities):
+            claim = make_atomic_statement(sub_entity, drug_name, section)
+            sub_entity["atomic_statement"] = claim
+
+            prompt = FACTSCORE_PROMPT.format(
+                claim=claim,
+                section=section,
+                source_text=source_text[:8000],
+            )
+
+            body = {
+                "model": model,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": FACTSCORE_SYSTEM},
+                    {"role": "user", "content": prompt},
+                ],
+            }
+            # gpt-5 family doesn't support temperature=0
+            if not model.startswith("gpt-5"):
+                body["temperature"] = 0
+
+            task = {
+                "custom_id": f"{row_idx}_{sub_idx}",
+                "method": "POST",
+                "url": "/v1/chat/completions",
+                "body": body,
+            }
+            tasks.append(task)
+
+    if skipped:
+        logger.info(f"  Skipped {skipped} rows (no source text or no entities)")
+    logger.info(f"  {len(tasks)} sub-entities to verify")
+
+    # Split into chunks and write separate JSONL files
+    batch_files = []
+    n_chunks = max(1, (len(tasks) + MAX_BATCH_TASKS - 1) // MAX_BATCH_TASKS)
+
+    if n_chunks == 1:
+        # Single file — use prefix directly
+        with open(batch_file_prefix, "w") as f:
+            for task in tasks:
+                f.write(json.dumps(task) + "\n")
+        batch_files.append(batch_file_prefix)
+        logger.info(f"  Created batch file with {len(tasks)} tasks: {batch_file_prefix}")
+    else:
+        logger.info(f"  Splitting {len(tasks)} tasks into {n_chunks} batches of ~{MAX_BATCH_TASKS}")
+        base = batch_file_prefix.replace(".jsonl", "")
+        for chunk_idx in range(n_chunks):
+            start = chunk_idx * MAX_BATCH_TASKS
+            end = min(start + MAX_BATCH_TASKS, len(tasks))
+            chunk = tasks[start:end]
+            chunk_file = f"{base}_part{chunk_idx + 1}.jsonl"
+            with open(chunk_file, "w") as f:
+                for task in chunk:
+                    f.write(json.dumps(task) + "\n")
+            batch_files.append(chunk_file)
+            logger.info(f"  Part {chunk_idx + 1}/{n_chunks}: {len(chunk)} tasks → {chunk_file}")
+
+    return batch_files
+
+
+def _submit_batch(client: OpenAI, batch_file: str) -> str:
+    """Upload JSONL and submit batch job. Returns batch_id."""
+    with open(batch_file, "rb") as f:
+        file_obj = client.files.create(file=f, purpose="batch")
+    logger.info(f"  Uploaded batch file: {file_obj.id}")
+
+    batch = client.batches.create(
+        input_file_id=file_obj.id,
+        endpoint="/v1/chat/completions",
+        completion_window="24h",
+    )
+    logger.info(f"  Submitted batch job: {batch.id}")
+    return batch.id
+
+
+def _poll_batch(client: OpenAI, batch_id: str, poll_interval: int = 30) -> dict:
+    """Poll batch until complete. Returns batch object dict."""
+    logger.info(f"  Polling batch {batch_id} every {poll_interval}s...")
+
+    while True:
+        batch = client.batches.retrieve(batch_id)
+        status = batch.status
+        completed = batch.request_counts.completed if batch.request_counts else 0
+        total = batch.request_counts.total if batch.request_counts else 0
+        failed = batch.request_counts.failed if batch.request_counts else 0
+
+        logger.info(f"  Batch status: {status} ({completed}/{total} done, {failed} failed)")
+
+        if status == "completed":
+            return {
+                "status": status,
+                "output_file_id": batch.output_file_id,
+                "completed": completed,
+                "total": total,
+                "failed": failed,
+            }
+        elif status in ("failed", "expired", "cancelled"):
+            error_msg = str(batch.errors) if batch.errors else "Unknown error"
+            raise RuntimeError(f"Batch {batch_id} {status}: {error_msg}")
+
+        time.sleep(poll_interval)
+
+
+def _parse_batch_results(client: OpenAI, output_file_id: str) -> dict:
+    """Download and parse batch results. Returns {custom_id: {factscore, explanation}}."""
+    content = client.files.content(output_file_id)
+    results_text = content.text
+
+    parsed = {}
+    errors = 0
+
+    for line in results_text.strip().split("\n"):
+        if not line:
+            continue
+        try:
+            result = json.loads(line)
+            custom_id = result.get("custom_id", "")
+            response = result.get("response", {})
+
+            if response.get("status_code") == 200:
+                body = response.get("body", {})
+                choices = body.get("choices", [])
+                if choices:
+                    msg_content = choices[0].get("message", {}).get("content", "{}")
+                    try:
+                        clean = strip_markdown_json(msg_content)
+                        fs_result = json.loads(clean)
+                        parsed[custom_id] = {
+                            "factscore": int(fs_result.get("factscore", 0)),
+                            "explanation": fs_result.get("explanation", ""),
+                        }
+                    except (json.JSONDecodeError, ValueError):
+                        logger.warning(f"JSON parse failed for {custom_id}")
+                        parsed[custom_id] = {"factscore": 0, "explanation": "Parse error"}
+                        errors += 1
+            else:
+                logger.warning(f"Non-200 for {custom_id}: {response.get('status_code')}")
+                parsed[custom_id] = {"factscore": 0, "explanation": "API error"}
+                errors += 1
+        except Exception as e:
+            logger.error(f"Error parsing batch line: {e}")
+            errors += 1
+
+    if errors:
+        logger.warning(f"  {errors} errors during batch result parsing")
+    logger.info(f"  Parsed {len(parsed)} results from batch")
+    return parsed
+
+
+def _merge_batch_results(entities: list[dict], batch_results: dict):
+    """Merge batch results back into entities in-place."""
+    matched = 0
+    missing = 0
+
+    for row_idx, entity in enumerate(entities):
+        sub_entities = entity.get("entities", [])
+        scores = []
+
+        for sub_idx, sub_entity in enumerate(sub_entities):
+            custom_id = f"{row_idx}_{sub_idx}"
+            if custom_id in batch_results:
+                fs = batch_results[custom_id]
+                sub_entity["factscore"] = fs["factscore"]
+                sub_entity["factscore_explanation"] = fs["explanation"]
+                scores.append(fs["factscore"])
+                matched += 1
+            else:
+                sub_entity["factscore"] = None
+                sub_entity["factscore_explanation"] = "No batch result"
+                missing += 1
+
+        # Aggregate row-level score
+        if scores:
+            entity["factscore_avg"] = round(sum(scores) / len(scores), 2)
+            entity["factscore_note"] = f"Avg of {len(scores)} entities"
+        else:
+            entity["factscore_avg"] = None
+            entity["factscore_note"] = "No scores"
+
+    logger.info(f"  Merged: {matched} matched, {missing} missing")
+
+
+def score_all_entities_batch(
+    entities: list[dict],
+    source_index: dict,
+    scorer: FactScorer,
+    output_dir: str,
+    poll_interval: int = 30,
+    batch_state_file: str | None = None,
+) -> list[dict]:
+    """Score all entities using OpenAI Batch API.
+
+    Automatically splits into multiple batches if >25K tasks (OpenAI limits:
+    50K requests / 200MB per batch file / 40M enqueued tokens).
+    Batches are submitted sequentially (submit → poll → next) to stay within
+    the enqueued token limit.
+    """
+
+    # Check for resume: if batch state file exists, resume from saved state
+    state = {}
+    if batch_state_file and Path(batch_state_file).exists():
+        try:
+            state = load_json(batch_state_file)
+            if state.get("batch_files"):
+                logger.info(f"  Resuming: {len(state.get('completed_ids', []))} of "
+                            f"{len(state['batch_files'])} batches done")
+        except Exception:
+            state = {}
+
+    batch_files = state.get("batch_files", [])
+    completed_ids = state.get("completed_ids", [])  # list of {batch_id, output_file_id}
+
+    if not batch_files:
+        # Build batch files (may be split into multiple)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        batch_file_prefix = os.path.join(output_dir, f"factscore_batch_tasks_{ts}.jsonl")
+        batch_files = _build_batch_tasks(entities, source_index, scorer.model, batch_file_prefix)
+
+        # Save initial state
+        if batch_state_file:
+            with open(batch_state_file, "w") as f:
+                json.dump({
+                    "batch_files": batch_files,
+                    "completed_ids": [],
+                    "submitted_at": datetime.now().isoformat(),
+                }, f)
+
+    # Process batches sequentially: submit → poll → collect → next
+    completed_file_set = {c["batch_file"] for c in completed_ids}
+    all_batch_results = {}
+
+    # First, re-download results from already-completed batches
+    for c in completed_ids:
+        logger.info(f"  Re-downloading completed batch: {c['batch_id']}")
+        partial = _parse_batch_results(scorer.client, c["output_file_id"])
+        all_batch_results.update(partial)
+
+    # Process remaining batches one at a time
+    for i, bf in enumerate(batch_files):
+        if bf in completed_file_set:
+            continue
+
+        logger.info(f"  Submitting batch {i + 1}/{len(batch_files)}: {bf}")
+        batch_id = _submit_batch(scorer.client, bf)
+
+        logger.info(f"  Polling batch {i + 1}/{len(batch_files)}: {batch_id}")
+        batch_info = _poll_batch(scorer.client, batch_id, poll_interval)
+
+        partial = _parse_batch_results(scorer.client, batch_info["output_file_id"])
+        all_batch_results.update(partial)
+
+        completed_ids.append({
+            "batch_file": bf,
+            "batch_id": batch_id,
+            "output_file_id": batch_info["output_file_id"],
+        })
+
+        # Update state file after each batch completes (for resume)
+        if batch_state_file:
+            with open(batch_state_file, "w") as f:
+                json.dump({
+                    "batch_files": batch_files,
+                    "completed_ids": completed_ids,
+                    "submitted_at": state.get("submitted_at", datetime.now().isoformat()),
+                }, f)
+
+        logger.info(f"  Batch {i + 1}/{len(batch_files)} done. "
+                     f"Running total: {len(all_batch_results)} results")
+
+    logger.info(f"  Total results across all batches: {len(all_batch_results)}")
+
+    # Merge all results into entities
+    _merge_batch_results(entities, all_batch_results)
+
+    # Clean up state file after successful merge
+    if batch_state_file and Path(batch_state_file).exists():
+        Path(batch_state_file).unlink()
+
+    return entities
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -368,8 +755,12 @@ def main():
                         help="LLM provider for fact scoring (default: deepseek)")
     parser.add_argument("--model", type=str, default=None,
                         help="Model override")
+    parser.add_argument("--mode", type=str, default="sync", choices=["sync", "batch"],
+                        help="Scoring mode: sync (real-time) or batch (OpenAI Batch API)")
     parser.add_argument("--num-workers", type=int, default=4,
-                        help="Concurrent API workers (default: 4)")
+                        help="Concurrent API workers for sync mode (default: 4)")
+    parser.add_argument("--poll-interval", type=int, default=30,
+                        help="Seconds between batch status polls (default: 30)")
     parser.add_argument("--output-dir", type=str, default="checkpoints",
                         help="Output directory for scored files")
     parser.add_argument("--log-dir", type=str, default="logs")
@@ -380,7 +771,13 @@ def main():
     logger.info("FactScore Verification Pipeline")
     logger.info("=" * 70)
     logger.info(f"Provider: {args.provider}")
+    logger.info(f"Mode: {args.mode}")
     logger.info(f"Source: {args.source}")
+
+    # Validate batch mode requires openai
+    if args.mode == "batch" and args.provider != "openai":
+        logger.error("Batch mode requires --provider openai")
+        return 1
 
     # Build source index
     source_index = build_source_index(args.source)
@@ -417,15 +814,26 @@ def main():
         out_name = filepath.stem + "_with_factscore.json"
         out_path = Path(args.output_dir) / out_name
 
-        # Score
-        scored = score_all_entities(
-            entities,
-            source_index,
-            scorer,
-            num_workers=args.num_workers,
-            checkpoint_file=str(out_path),
-            checkpoint_interval=50,
-        )
+        # Score using appropriate mode
+        if args.mode == "batch":
+            batch_state = os.path.join(args.output_dir, filepath.stem + "_batch_state.json")
+            scored = score_all_entities_batch(
+                entities,
+                source_index,
+                scorer,
+                output_dir=args.output_dir,
+                poll_interval=args.poll_interval,
+                batch_state_file=batch_state,
+            )
+        else:
+            scored = score_all_entities(
+                entities,
+                source_index,
+                scorer,
+                num_workers=args.num_workers,
+                checkpoint_file=str(out_path),
+                checkpoint_interval=50,
+            )
 
         # Final save
         output = {
@@ -433,6 +841,7 @@ def main():
             "factscore_metadata": {
                 "provider": args.provider,
                 "model": scorer.model,
+                "mode": args.mode,
                 "source_file": args.source,
                 "extraction_file": str(filepath),
                 "timestamp": datetime.now().isoformat(),

@@ -169,16 +169,20 @@ Return JSON:
 
 For each pediatric recommendation, extract:
 - age_group: The age range (e.g., "under 2 years", "2-12 years", "12-17 years")
+- indication: The specific condition or use the recommendation applies to (e.g., "asthma", "allergic rhinitis", "exercise-induced bronchoconstriction"). Use "general" only if the recommendation applies to ALL indications for this drug.
 - recommendation: Whether use is approved, not recommended, or contraindicated
 - dosing_info: Any pediatric-specific dosing if mentioned
 - safety_info: Any safety considerations for this age group
 - text_span: The exact text from which this was extracted
+
+IMPORTANT: A single drug may have DIFFERENT age cutoffs for different indications. Extract each indication-age combination as a SEPARATE entry. Do NOT collapse them.
 
 Return JSON:
 {
   "extractions": [
     {
       "age_group": "string",
+      "indication": "string",
       "recommendation": "approved" | "not_recommended" | "contraindicated" | "not_established",
       "dosing_info": "string or null",
       "safety_info": "string or null",

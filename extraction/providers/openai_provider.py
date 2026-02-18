@@ -15,6 +15,22 @@ from .base import BaseProvider, ExtractionRequest, ExtractionResponse, register_
 from ..prompts import SYSTEM_PROMPT, SECTION_PROMPTS
 from ..utils.token_confidence import build_token_spans, find_entity_token_probs
 
+# Known section names for parsing custom_id
+_KNOWN_SECTIONS = set(SECTION_PROMPTS.keys())
+
+
+def _parse_custom_id(custom_id: str) -> tuple:
+    """Parse '{drug_id}_{section_name}' where drug_id may contain underscores."""
+    for section in _KNOWN_SECTIONS:
+        suffix = f"_{section}"
+        if custom_id.endswith(suffix):
+            return custom_id[:-len(suffix)], section
+    # Fallback: split on last underscore
+    if "_" in custom_id:
+        idx = custom_id.rfind("_")
+        return custom_id[:idx], custom_id[idx+1:]
+    return custom_id, "unknown"
+
 
 def _serialize_logprobs(logprobs_data) -> Optional[List[Dict[str, Any]]]:
     """Serialize OpenAI logprobs into a JSON-safe list of dicts."""
@@ -199,10 +215,9 @@ class OpenAIProvider(BaseProvider):
             result = json.loads(line)
             custom_id = result.get("custom_id", "")
 
-            # Parse custom_id to get drug_id and section_name
-            parts = custom_id.split("_", 1)
-            drug_id = parts[0] if parts else "unknown"
-            section_name = parts[1] if len(parts) > 1 else "unknown"
+            # Parse custom_id: format is "{drug_id}_{section_name}"
+            # drug_id contains underscores/hyphens (UUIDs), so match known sections from the end
+            drug_id, section_name = _parse_custom_id(custom_id)
 
             # Parse response
             if result.get("response") and result["response"].get("body"):

@@ -13,6 +13,22 @@ from together import Together
 
 from .base import BaseProvider, ExtractionRequest, ExtractionResponse, register_provider
 from ..prompts import SYSTEM_PROMPT, SECTION_PROMPTS
+
+# Known section names for parsing custom_id
+_KNOWN_SECTIONS = set(SECTION_PROMPTS.keys())
+
+
+def _parse_custom_id(custom_id: str) -> tuple:
+    """Parse '{drug_id}_{section_name}' where drug_id may contain underscores."""
+    for section in _KNOWN_SECTIONS:
+        suffix = f"_{section}"
+        if custom_id.endswith(suffix):
+            return custom_id[:-len(suffix)], section
+    # Fallback: split on last underscore
+    if "_" in custom_id:
+        idx = custom_id.rfind("_")
+        return custom_id[:idx], custom_id[idx+1:]
+    return custom_id, "unknown"
 from ..utils.token_confidence import normalize_logprobs, build_token_spans, find_entity_token_probs
 
 
@@ -182,7 +198,7 @@ class TogetherProvider(BaseProvider):
         job = batch.job if hasattr(batch, 'job') else batch
         status = job.status if hasattr(job, 'status') else 'unknown'
 
-        if status != "completed":
+        if status.lower() != "completed":
             raise ValueError(f"Batch {batch_id} is not completed (status: {status})")
 
         # Get output file ID
@@ -193,8 +209,12 @@ class TogetherProvider(BaseProvider):
         # Download results
         result_content = self.client.files.content(output_file_id)
 
-        # Together AI returns bytes, decode to string
-        if isinstance(result_content, bytes):
+        # Together AI returns BinaryAPIResponse — use .text() or .read()
+        if hasattr(result_content, 'text') and callable(result_content.text):
+            result_text = result_content.text()
+        elif hasattr(result_content, 'read') and callable(result_content.read):
+            result_text = result_content.read().decode('utf-8')
+        elif isinstance(result_content, bytes):
             result_text = result_content.decode('utf-8')
         else:
             result_text = str(result_content)
@@ -210,15 +230,15 @@ class TogetherProvider(BaseProvider):
             result = json.loads(line)
             custom_id = result.get("custom_id", "")
 
-            # Parse custom_id to get drug_id and section_name
-            parts = custom_id.split("_", 1)
-            drug_id = parts[0] if parts else "unknown"
-            section_name = parts[1] if len(parts) > 1 else "unknown"
+            # Parse custom_id: format is "{drug_id}_{section_name}"
+            # drug_id contains underscores/hyphens (UUIDs), so match known sections from the end
+            drug_id, section_name = _parse_custom_id(custom_id)
 
-            # Together AI batch result structure
+            # Together AI batch result structure: response.body.choices or response.choices
             if result.get("response"):
                 response_data = result["response"]
-                choices = response_data.get("choices", [])
+                body = response_data.get("body", response_data)
+                choices = body.get("choices", [])
 
                 if choices:
                     choice = choices[0]
@@ -239,16 +259,22 @@ class TogetherProvider(BaseProvider):
                     metadata = {
                         "batch_id": batch_id,
                         "custom_id": custom_id,
-                        "model_id": response_data.get("model", self.model),
+                        "model_id": body.get("model", self.model),
                         "finish_reason": choice.get("finish_reason"),
-                        "usage": response_data.get("usage"),
-                        "response_id": response_data.get("id"),
+                        "usage": body.get("usage"),
+                        "response_id": body.get("id"),
+                        "status_code": response_data.get("status_code"),
                     }
 
                     # Parse entities from JSON
                     try:
                         extracted = json.loads(content)
-                        entities = extracted.get("extractions", [])
+                        if isinstance(extracted, dict):
+                            entities = extracted.get("extractions", [])
+                        elif isinstance(extracted, list):
+                            entities = extracted
+                        else:
+                            entities = []
 
                         # Add token confidence to each entity
                         if normalized_lp:
@@ -258,11 +284,12 @@ class TogetherProvider(BaseProvider):
                                 entity_key = self._get_entity_key(section_name)
                                 if entity_key and entity_key in entity:
                                     entity_name = entity[entity_key]
-                                    confidence = find_entity_token_probs(
-                                        token_spans, full_text, entity_name
-                                    )
-                                    if confidence:
-                                        entity["confidence"] = confidence
+                                    if entity_name and isinstance(entity_name, str):
+                                        confidence = find_entity_token_probs(
+                                            token_spans, full_text, entity_name
+                                        )
+                                        if confidence:
+                                            entity["confidence"] = confidence
 
                         response = ExtractionResponse(
                             drug_id=drug_id,
@@ -355,11 +382,12 @@ class TogetherProvider(BaseProvider):
                         entity_key = self._get_entity_key(request.section_name)
                         if entity_key and entity_key in entity:
                             entity_name = entity[entity_key]
-                            confidence = find_entity_token_probs(
-                                token_spans, full_text, entity_name
-                            )
-                            if confidence:
-                                entity["confidence"] = confidence
+                            if entity_name and isinstance(entity_name, str):
+                                confidence = find_entity_token_probs(
+                                    token_spans, full_text, entity_name
+                                )
+                                if confidence:
+                                    entity["confidence"] = confidence
 
                 # Build response metadata
                 metadata = {

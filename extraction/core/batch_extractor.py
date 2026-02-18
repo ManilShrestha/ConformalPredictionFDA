@@ -227,6 +227,10 @@ class BatchExtractor(BaseExtractor):
                 logger.warning(f"No drug metadata for custom_id: {custom_id}")
                 continue
 
+            # Fill in drug_name from metadata if missing (batch API doesn't return it)
+            if not response.drug_name:
+                response.drug_name = self._get_drug_name(drug)
+
             # Format result
             result = self._format_extraction_result(response, drug)
             formatted_results.append(result)
