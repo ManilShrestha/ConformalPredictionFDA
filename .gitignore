@@ -52,6 +52,7 @@ venv.bak/
 *_secret.txt
 credentials.json
 secrets.yaml
+provisional_chat.txt
 
 # Data files (large datasets)
 *.csv
